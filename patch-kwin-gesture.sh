@@ -8,7 +8,7 @@
 #
 # Approach:
 #   1. Locate kwin_wayland binary dynamically
-#   2. Use objdump to find all call sites to addTouchpadSwipeGesture
+#   2. Use objdump -D to find all call sites to addTouchpadSwipeGesture
 #   3. For each call site, look backwards for "mov $0x4,%edx" (ba 04 00 00 00)
 #      which is the finger-count argument
 #   4. Patch those specific bytes from 04 -> 03
@@ -104,114 +104,142 @@ fi
 
 info "Found kwin_wayland at: $KWIN_BIN"
 
-# --- Find addTouchpadSwipeGesture call sites via objdump ---
+# --- Find addTouchpadSwipeGesture call sites via objdump -D ---
 
 SYMBOL_NAME="addTouchpadSwipeGesture"
 
 info "Disassembling binary to locate '$SYMBOL_NAME' call sites..."
+info "(This may take 10-30 seconds on large binaries...)"
 
-# Get the full disassembly around call sites to addTouchpadSwipeGesture
-# We need to find the 'call' instructions that reference this symbol and then
-# look backwards for the mov $0x4,%edx instruction that sets the finger count.
+# Use objdump -D (full disassembly, all sections including PLT) and grep
+# for lines containing both "call" and our symbol name.
+# We filter to only actual call instructions (not the PLT definition itself).
+#
+# Example matching lines:
+#   80975:  e8 46 91 f8 ff   call  9ac0 <_ZN4KWin...addTouchpadSwipeGesture...@plt>
+#   809b3:  e8 08 91 f8 ff   call  9ac0 <_ZN4KWin...addTouchpadSwipeGesture...@plt>
 
-# First verify the symbol exists
-if ! objdump -t "$KWIN_BIN" 2>/dev/null | grep -q "$SYMBOL_NAME" && \
-   ! objdump -T "$KWIN_BIN" 2>/dev/null | grep -q "$SYMBOL_NAME" && \
-   ! objdump -d "$KWIN_BIN" 2>/dev/null | grep -q "$SYMBOL_NAME"; then
-    error "Could not find '$SYMBOL_NAME' in $KWIN_BIN."
-    error "This binary may not contain the touchpad gesture code."
+CALL_LINES=$(objdump -D "$KWIN_BIN" 2>/dev/null | grep -i "$SYMBOL_NAME" | grep -i "call" | grep -v "^0" || true)
+
+# The grep -v "^0" filters out the PLT entry header line like:
+#   0000000000009ac0 <_ZN4KWin...>:
+# We only want the indented call instructions.
+# But let's be more precise - call lines have leading whitespace:
+
+if [[ -z "$CALL_LINES" ]]; then
+    # Try without the filter
+    CALL_LINES=$(objdump -D "$KWIN_BIN" 2>/dev/null | grep -i "$SYMBOL_NAME" | grep -iE '^\s+[0-9a-f]+:.*call' || true)
+fi
+
+if [[ -z "$CALL_LINES" ]]; then
+    error "Could not find any call sites to '$SYMBOL_NAME' in $KWIN_BIN."
+    error ""
+    error "Debug: try running manually:"
+    error "  objdump -D $KWIN_BIN | grep -i $SYMBOL_NAME"
     exit 1
 fi
 
-info "Symbol '$SYMBOL_NAME' confirmed present."
-
-# Find the addresses of call instructions to addTouchpadSwipeGesture
-# objdump output looks like:
-#   d7b65:  e8 06 dd f7 ff   call  55870 <...addTouchpadSwipeGesture...>
+# Extract addresses from call lines
+# Lines look like: "   80975:       e8 46 91 f8 ff          call   9ac0 <...>"
+# The address is the hex before the colon, with leading whitespace.
 CALL_ADDRS=()
 
 while IFS= read -r line; do
-    # Extract the address (first field before the colon)
-    addr=$(echo "$line" | grep -oP '^\s*[0-9a-f]+' | tr -d ' ')
-    if [[ -n "$addr" ]]; then
+    # Trim leading whitespace and extract hex address before ':'
+    addr=$(echo "$line" | sed 's/^[[:space:]]*//' | cut -d: -f1)
+    if [[ "$addr" =~ ^[0-9a-fA-F]+$ ]]; then
         CALL_ADDRS+=("$addr")
     fi
-done < <(objdump -d "$KWIN_BIN" 2>/dev/null | grep -i "call.*$SYMBOL_NAME")
+done <<< "$CALL_LINES"
 
 if [[ ${#CALL_ADDRS[@]} -eq 0 ]]; then
-    error "Found the symbol but could not locate any call sites."
-    error "The binary may be stripped in an unexpected way."
+    error "Found the symbol but could not parse call site addresses."
+    error ""
+    error "Raw grep output was:"
+    error "$CALL_LINES"
     exit 1
 fi
 
-info "Found ${#CALL_ADDRS[@]} call site(s) to '$SYMBOL_NAME'."
+info "Found ${#CALL_ADDRS[@]} call site(s) to '$SYMBOL_NAME':"
+for addr in "${CALL_ADDRS[@]}"; do
+    info "  0x$addr"
+done
 
-# --- For each call site, find the "mov $0x4,%edx" instruction nearby ---
-# The instruction "mov $0x4,%edx" encodes as: ba 04 00 00 00
+# --- Convert virtual addresses to file offsets ---
+# objdump shows virtual addresses. We need file offsets to read/write bytes.
+# Parse section headers to build VMA -> file offset mapping.
+
+vma_to_file_offset() {
+    local vaddr_hex=$1
+    local vaddr_dec=$((16#$vaddr_hex))
+
+    while IFS= read -r sec_line; do
+        local s_vma=$(echo "$sec_line" | awk '{print $4}')
+        local s_size=$(echo "$sec_line" | awk '{print $3}')
+        local s_fileoff=$(echo "$sec_line" | awk '{print $6}')
+
+        local s_vma_dec=$((16#$s_vma))
+        local s_size_dec=$((16#$s_size))
+        local s_fileoff_dec=$((16#$s_fileoff))
+
+        if [[ $vaddr_dec -ge $s_vma_dec ]] && [[ $vaddr_dec -lt $((s_vma_dec + s_size_dec)) ]]; then
+            echo $((vaddr_dec - s_vma_dec + s_fileoff_dec))
+            return 0
+        fi
+    done < <(objdump -h "$KWIN_BIN" 2>/dev/null | grep -E '^\s*[0-9]+ \.')
+
+    # Fallback: for PIE binaries where VMA == file offset in .text
+    echo "$vaddr_dec"
+    return 1
+}
+
+# --- For each call site, find "mov $0x4,%edx" (ba 04 00 00 00) nearby ---
+# The finger count is the second argument (passed in %edx per x86_64 SysV ABI).
+# "mov $0x4,%edx" encodes as: ba 04 00 00 00
 # It should appear within ~20 bytes before the call instruction.
-# We search a window of 32 bytes before each call site for this pattern.
 
 SEARCH_WINDOW=32
 FINGER_BYTE_PATTERN="ba04000000"  # mov $0x4,%edx
-PATCHED_BYTE="03"                  # change to mov $0x3,%edx
 
-# We need to figure out the file offset vs virtual address difference.
-# objdump shows virtual addresses. We need to convert to file offsets.
-# Get the .text section info to compute the offset.
+info ""
+info "Scanning for finger-count arguments near each call site..."
 
-TEXT_INFO=$(objdump -h "$KWIN_BIN" 2>/dev/null | grep '\.text')
-if [[ -z "$TEXT_INFO" ]]; then
-    error "Could not find .text section in binary."
-    exit 1
-fi
-
-# Parse: Idx Name Size VMA LMA File_off Algn
-# e.g.:  13 .text  005a1234  0000000000055000  0000000000055000  00055000  2**4
-TEXT_VMA=$(echo "$TEXT_INFO" | awk '{print $4}')
-TEXT_FILEOFF=$(echo "$TEXT_INFO" | awk '{print $6}')
-
-# Convert hex to decimal
-TEXT_VMA_DEC=$((16#$TEXT_VMA))
-TEXT_FILEOFF_DEC=$((16#$TEXT_FILEOFF))
-
-# The offset adjustment: file_offset = virtual_address - text_vma + text_fileoff
-OFFSET_ADJUST=$((TEXT_FILEOFF_DEC - TEXT_VMA_DEC))
-
-info "Text section: VMA=0x$TEXT_VMA, FileOffset=0x$TEXT_FILEOFF (adjust=$OFFSET_ADJUST)"
-
-# Collect the file offsets where we need to patch (the 04 byte in "ba 04 00 00 00")
 PATCH_OFFSETS=()
 
 for call_addr in "${CALL_ADDRS[@]}"; do
-    CALL_VMA=$((16#$call_addr))
-    
-    # Search window: 32 bytes before the call instruction
-    WINDOW_START_VMA=$((CALL_VMA - SEARCH_WINDOW))
-    WINDOW_START_FILE=$((WINDOW_START_VMA + OFFSET_ADJUST))
-    
-    # Read the 32-byte window as hex
+    CALL_FILE_OFFSET=$(vma_to_file_offset "$call_addr")
+
+    # Search window: bytes before the call instruction
+    WINDOW_START_FILE=$((CALL_FILE_OFFSET - SEARCH_WINDOW))
+
+    if [[ $WINDOW_START_FILE -lt 0 ]]; then
+        WINDOW_START_FILE=0
+    fi
+
+    # Read the window as hex
     WINDOW_HEX=$(xxd -p -l $SEARCH_WINDOW -s $WINDOW_START_FILE "$KWIN_BIN" | tr -d '[:space:]')
-    
-    # Look for "ba04000000" in this window
-    # Find the position within the window
+
+    # Look for "ba04000000" in this window (last occurrence, closest to call)
     PATTERN_POS=$(echo "$WINDOW_HEX" | grep -bo "$FINGER_BYTE_PATTERN" | tail -n1 | cut -d: -f1 || true)
-    
+
     if [[ -n "$PATTERN_POS" ]]; then
-        # Each hex char = half a byte, so divide position by 2 for byte offset within window
+        # In the hex string, each char is a nibble (half byte).
+        # grep -bo gives character offset in the hex string.
+        # Divide by 2 to get byte offset within the window.
         BYTE_OFFSET_IN_WINDOW=$((PATTERN_POS / 2))
-        # The "04" byte is at position +1 within "ba 04 00 00 00"
+        # The "04" byte is 1 byte into "ba 04 00 00 00"
         PATCH_FILE_OFFSET=$((WINDOW_START_FILE + BYTE_OFFSET_IN_WINDOW + 1))
-        
+
         # Verify the byte at that offset is actually 0x04
-        VERIFY_BYTE=$(xxd -p -l 1 -s $PATCH_FILE_OFFSET "$KWIN_BIN")
-        
+        VERIFY_BYTE=$(xxd -p -l 1 -s "$PATCH_FILE_OFFSET" "$KWIN_BIN" | tr -d '[:space:]')
+
         if [[ "$VERIFY_BYTE" == "04" ]]; then
             PATCH_OFFSETS+=("$PATCH_FILE_OFFSET")
-            info "  Call at 0x$call_addr -> found finger count at file offset 0x$(printf '%x' $PATCH_FILE_OFFSET)"
+            info "  Call at 0x$call_addr -> finger count at file offset 0x$(printf '%x' $PATCH_FILE_OFFSET) [value: 0x04]"
         elif [[ "$VERIFY_BYTE" == "03" ]]; then
-            info "  Call at 0x$call_addr -> already patched (value is 0x03)"
+            info "  Call at 0x$call_addr -> already patched (value: 0x03)"
         else
-            warn "  Call at 0x$call_addr -> unexpected byte value 0x$VERIFY_BYTE at expected position"
+            warn "  Call at 0x$call_addr -> unexpected byte 0x$VERIFY_BYTE at expected position"
         fi
     else
         # Check if already patched (ba03000000)
@@ -219,7 +247,8 @@ for call_addr in "${CALL_ADDRS[@]}"; do
         if [[ -n "$PATCHED_POS" ]]; then
             info "  Call at 0x$call_addr -> already patched (3-finger)"
         else
-            warn "  Call at 0x$call_addr -> could not find finger count instruction in preceding $SEARCH_WINDOW bytes"
+            warn "  Call at 0x$call_addr -> could not find 'mov \$0x4,%%edx' in preceding $SEARCH_WINDOW bytes"
+            warn "    Window hex: $WINDOW_HEX"
         fi
     fi
 done
@@ -227,13 +256,10 @@ done
 # --- Check results ---
 
 if [[ ${#PATCH_OFFSETS[@]} -eq 0 ]]; then
-    # Check if everything was already patched
-    ALL_HEX=$(xxd -p -c 0 "$KWIN_BIN" | tr -d '[:space:]')
-    ALREADY_COUNT=$(echo "$ALL_HEX" | grep -o "ba03000000" | wc -l || true)
-    
+    warn ""
     warn "No unpatched call sites found."
-    warn "The binary may already be patched (found $ALREADY_COUNT instances of 'mov \$0x3,%edx')."
-    warn "If you want to re-patch, restore from backup first: sudo ./restore-kwin-gesture.sh"
+    warn "The binary may already be patched."
+    warn "To re-patch, restore from backup first: sudo ./restore-kwin-gesture.sh"
     exit 0
 fi
 
@@ -255,12 +281,11 @@ fi
 
 info "Applying patch (4-finger -> 3-finger)..."
 
-# Work on a copy
+# Work on a copy to avoid corrupting the binary on failure
 PATCHED_FILE=$(mktemp /tmp/kwin_wayland_patched.XXXXXX)
 cp "$KWIN_BIN" "$PATCHED_FILE"
 
 for offset in "${PATCH_OFFSETS[@]}"; do
-    # Write 0x03 at the specific offset
     printf '\x03' | dd of="$PATCHED_FILE" bs=1 seek="$offset" count=1 conv=notrunc status=none
     info "  Patched offset 0x$(printf '%x' $offset): 0x04 -> 0x03"
 done
@@ -269,7 +294,7 @@ done
 
 PATCH_OK=true
 for offset in "${PATCH_OFFSETS[@]}"; do
-    VERIFY=$(xxd -p -l 1 -s "$offset" "$PATCHED_FILE")
+    VERIFY=$(xxd -p -l 1 -s "$offset" "$PATCHED_FILE" | tr -d '[:space:]')
     if [[ "$VERIFY" != "03" ]]; then
         error "Verification failed at offset 0x$(printf '%x' $offset): expected 03, got $VERIFY"
         PATCH_OK=false
@@ -282,7 +307,7 @@ if [[ "$PATCH_OK" != "true" ]]; then
     exit 1
 fi
 
-# Sanity check: file size should be identical
+# Sanity check: file size must be identical (we only changed byte values, not length)
 ORIG_SIZE=$(stat -c%s "$KWIN_BIN")
 PATCH_SIZE=$(stat -c%s "$PATCHED_FILE")
 
